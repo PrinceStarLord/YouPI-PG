@@ -3,6 +3,12 @@ import { PaymentSessionRepository } from '@youpi/db';
 import { generateHmac, toRupeesString, validateOutboundWebhookUrl } from '@youpi/common';
 import { toPublicOutcome, isDispatchableOutcome, settlementStateFor } from './state-machine.js';
 
+/** Recovery sweep sizing. Candidates behind an invalid endpoint are skipped, not counted. */
+const RECOVERY_OUTBOX_BATCH = 20;
+const RECOVERY_MISSING_BATCH = 100;
+const RECOVERY_SCAN_PAGE = 100;
+const RECOVERY_MAX_SCAN = 5000;
+
 export class WebhookEngine {
   /**
    * @param {{
@@ -289,25 +295,61 @@ export class WebhookEngine {
    * historic SUCCESS rows are never swept into webhooks on upgrade.
    */
   async recoverOutbox() {
-    const rows = this.db.query(`
-      SELECT o.payment_id, o.event_type
-      FROM payment_webhook_outbox o
-      WHERE NOT EXISTS (
-        SELECT 1 FROM webhook_deliveries d
-        WHERE d.payment_id = o.payment_id AND d.event_type = o.event_type
-      )
-      ORDER BY o.created_at, o.payment_id LIMIT 20
-    `);
+    const candidates = this._scanRecoverable({
+      limit: RECOVERY_OUTBOX_BATCH,
+      sql: `
+        SELECT o.payment_id, o.event_type
+        FROM payment_webhook_outbox o
+        WHERE NOT EXISTS (
+          SELECT 1 FROM webhook_deliveries d
+          WHERE d.payment_id = o.payment_id AND d.event_type = o.event_type
+        )
+        ORDER BY o.created_at, o.payment_id`,
+      merchantIdOf: (row) => this.sessionRepo.findById(row.payment_id)?.merchantId
+    });
     const outcomes = [];
-    for (const row of rows) {
+    for (const row of candidates) {
       const session = this.sessionRepo.findById(row.payment_id);
       if (!session) continue;
-      const merchant = this.merchantRepo.findById(session.merchantId);
-      // Keep unconfigured merchants' events in the outbox for human remediation.
-      if (!merchant?.webhookUrl || !merchant.webhookSecret) continue;
       outcomes.push(await this.dispatch(row.event_type, session));
     }
     return outcomes;
+  }
+
+  /**
+   * Pages through recovery candidates and returns up to `limit` rows whose merchant has a
+   * usable outbound webhook endpoint. Rows for merchants with a missing or invalid endpoint
+   * are deliberately retained (for human remediation) but are skipped here, so a backlog
+   * behind one misconfigured merchant can never occupy the whole batch and starve healthy
+   * merchants queued behind it.
+   * @private
+   */
+  _scanRecoverable({ sql, limit, merchantIdOf }) {
+    const usable = new Map(); // merchantId -> boolean, memoised for this scan
+    const isUsable = (merchantId) => {
+      if (!merchantId) return false;
+      if (!usable.has(merchantId)) {
+        const merchant = this.merchantRepo.findById(merchantId);
+        usable.set(
+          merchantId,
+          Boolean(merchant?.webhookUrl && merchant.webhookSecret && validateOutboundWebhookUrl(merchant.webhookUrl).valid)
+        );
+      }
+      return usable.get(merchantId);
+    };
+
+    const picked = [];
+    for (let offset = 0; offset < RECOVERY_MAX_SCAN && picked.length < limit; offset += RECOVERY_SCAN_PAGE) {
+      const page = this.db.query(`${sql} LIMIT ? OFFSET ?`, [RECOVERY_SCAN_PAGE, offset]);
+      for (const row of page) {
+        if (isUsable(merchantIdOf(row))) {
+          picked.push(row);
+          if (picked.length >= limit) break;
+        }
+      }
+      if (page.length < RECOVERY_SCAN_PAGE) break;
+    }
+    return picked;
   }
 
   /**
@@ -333,19 +375,25 @@ export class WebhookEngine {
       recoveredCount += Number(res?.changes || 0);
     }
 
-    // Find terminal payment sessions for merchants with configured webhooks that have NO webhook_deliveries row at all.
-    const orphanedSessions = this.db.query(`
-      SELECT ps.*
-      FROM payment_sessions ps
-      JOIN merchants m ON m.id = ps.merchant_id
-      WHERE ps.status IN ('SUCCESS', 'FAILED', 'EXPIRED', 'CANCELLED')
-        AND m.webhook_url IS NOT NULL AND m.webhook_url != ''
-        AND m.webhook_secret IS NOT NULL AND m.webhook_secret != ''
-        AND NOT EXISTS (
-          SELECT 1 FROM webhook_deliveries wd WHERE wd.payment_id = ps.id
-        )
-      LIMIT 100
-    `);
+    // Find terminal payment sessions for merchants with a usable webhook that have NO
+    // webhook_deliveries row at all. Candidates are collected first (paged, skipping
+    // merchants with an invalid endpoint) and only then inserted, so the paging offsets
+    // are not disturbed by the inserts.
+    const orphanedSessions = this._scanRecoverable({
+      limit: RECOVERY_MISSING_BATCH,
+      sql: `
+        SELECT ps.*
+        FROM payment_sessions ps
+        JOIN merchants m ON m.id = ps.merchant_id
+        WHERE ps.status IN ('SUCCESS', 'FAILED', 'EXPIRED', 'CANCELLED')
+          AND m.webhook_url IS NOT NULL AND m.webhook_url != ''
+          AND m.webhook_secret IS NOT NULL AND m.webhook_secret != ''
+          AND NOT EXISTS (
+            SELECT 1 FROM webhook_deliveries wd WHERE wd.payment_id = ps.id
+          )
+        ORDER BY ps.created_at, ps.id`,
+      merchantIdOf: (row) => row.merchant_id
+    });
 
     for (const sessionRow of orphanedSessions) {
       const merchant = this.merchantRepo.findById(sessionRow.merchant_id);
