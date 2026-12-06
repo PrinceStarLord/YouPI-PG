@@ -61,11 +61,12 @@ export function authGuard(req, res, pathname, url) {
     (level === 'observer' && safeEqual(presented, getObserverToken()))
   );
 
-  // If level is observer and an X-Device-Id is presented, pass to route handler for device verification
-  const deviceId = req.headers['x-device-id'];
-  const isDeviceRequest = level === 'observer' && Boolean(deviceId);
-
-  if (isBearerOk || isDeviceRequest) return false;
+  // An X-Device-Id header is NOT a credential: device ids are listed in the admin UI and are
+  // not secret. Letting it satisfy this guard allowed anyone who knew a device id to inject
+  // synthetic bank observations through the universal ingest route. Paired Android devices
+  // authenticate on their own routes (/pollers/android/events, /observers/sms), which verify
+  // a per-device HMAC and replay window; everything guarded here needs a bearer token.
+  if (isBearerOk) return false;
 
   HttpServer.json(res, 401, { error: 'Unauthorized', code: 'AUTH_REQUIRED' });
   return true;
