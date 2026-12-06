@@ -13,8 +13,8 @@ The **YOUPI Android Payment Observer** is a native Android Kotlin application de
    - The central self-hosted backend decides attribution based on the active queue slot, expected amount, and server timestamps.
 2. **Cryptographic Device Enrollment:**
    - The app does not contain hardcoded API keys or master secrets.
-   - It pairs with the merchant's gateway via an ephemeral enrollment token (scanned via QR code in the Merchant Admin).
-   - Upon pairing, the gateway assigns a permanent `deviceId` and unique 256-bit `signingKey` stored in Android's `EncryptedSharedPreferences` (backed by the hardware Android Keystore).
+   - It pairs with the merchant's gateway via a one-time enrollment token (scanned via QR code in the Merchant Admin). The token is bound to a merchant, expires after 10 minutes on the server clock, and can be used once.
+   - Upon pairing, the gateway assigns a permanent `deviceId` and unique 256-bit `signingKey`. The app keeps them in app-private `SharedPreferences` (not hardware-backed Keystore storage), so treat a rooted or compromised phone as able to extract the key; unpair the device in the Merchant Admin if it is lost.
    - Every observation submission is signed using `HMAC-SHA256(signingKey, body + ":" + timestamp)` with headers `X-Device-Id`, `X-Timestamp`, and `X-Signature`. Replay attacks are rejected if timestamp drift exceeds 60 seconds.
 
 ---

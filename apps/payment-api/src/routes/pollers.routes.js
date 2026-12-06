@@ -30,6 +30,23 @@ export function registerPollerRoutes(server, ctx) {
   // No public fallback: env value, else a random secret persisted in data/.secrets/.
   const enrollmentSecret = resolveSecret('android_enrollment_secret', 'ANDROID_ENROLLMENT_SECRET');
 
+  // One-time pairing tokens handed out in the pairing QR. Each is bound to a merchant, valid
+  // for PAIRING_TOKEN_TTL_MS on the SERVER clock, and consumed by the first successful pairing,
+  // so a photographed or leaked QR cannot be replayed and cannot choose a different merchant.
+  // (The long-lived ANDROID_ENROLLMENT_SECRET is no longer embedded in the QR.)
+  const PAIRING_TOKEN_TTL_MS = 10 * 60 * 1000;
+  const pairingTokens = new Map(); // token -> { merchantId, expiresAt }
+  const issuePairingToken = (merchantId) => {
+    const now = Date.now();
+    for (const [t, rec] of pairingTokens) if (rec.expiresAt <= now) pairingTokens.delete(t);
+    // Bound memory if the admin QR endpoint is hammered: evict the oldest outstanding tokens.
+    while (pairingTokens.size >= 200) pairingTokens.delete(pairingTokens.keys().next().value);
+    const token = crypto.randomBytes(24).toString('hex');
+    const expiresAt = now + PAIRING_TOKEN_TTL_MS;
+    pairingTokens.set(token, { merchantId, expiresAt });
+    return { token, expiresAt };
+  };
+
   // GET /api/v1/pollers/active-window (Enables deep intelligent DOM scanning for active amounts and dual-layer verification)
   server.get('/api/v1/pollers/active-window', async (req, res) => {
     // Observer-only. This returns every in-flight session with its exact amount and VPA,
@@ -351,12 +368,29 @@ export function registerPollerRoutes(server, ctx) {
   const handleAndroidPair = async (req, res) => {
     const body = await HttpServer.parseBody(req);
     const token = body.enrollmentToken || body.token;
-    const merchantId = body.merchantId || '00000000-0000-0000-0000-000000000001';
     const deviceName = body.deviceName || 'Android SMS Gateway';
     const deviceModel = body.deviceModel || 'Android Device';
 
-    // Verify enrollment token against system secret or merchant token
-    if (!token || !safeEqual(String(token), enrollmentSecret)) {
+    // Accept either a one-time QR token (merchant comes from the server-side record, never
+    // from the request body) or, for legacy/manual enrollment, the configured enrollment
+    // secret together with an existing merchant id.
+    let merchantId;
+    const tokenKey = token ? String(token) : '';
+    const record = tokenKey ? pairingTokens.get(tokenKey) : undefined;
+    if (record) {
+      if (record.expiresAt <= Date.now()) {
+        pairingTokens.delete(tokenKey);
+        HttpServer.json(res, 400, { error: 'PAIRING QR EXPIRED' });
+        return;
+      }
+      merchantId = record.merchantId;
+    } else if (tokenKey && safeEqual(tokenKey, enrollmentSecret)) {
+      merchantId = body.merchantId || '00000000-0000-0000-0000-000000000001';
+      if (!ctx.db.queryOne('SELECT id FROM merchants WHERE id = ?', [merchantId])) {
+        HttpServer.json(res, 400, { error: 'Unknown merchantId.' });
+        return;
+      }
+    } else {
       HttpServer.json(res, 401, { error: 'Invalid or expired device pairing enrollment token.' });
       return;
     }
@@ -391,6 +425,8 @@ export function registerPollerRoutes(server, ctx) {
           details: { deviceName, deviceModel }
         });
       }
+
+      if (record) pairingTokens.delete(tokenKey);
 
       HttpServer.json(res, 200, {
         paired: true,
@@ -713,9 +749,8 @@ export function registerPollerRoutes(server, ctx) {
     // Canonical runtime URL derivation (Part C2)
     const runtime = resolveRuntimeUrls(merchant?.branding || {});
     const baseUrl = runtime.apiUrl;
-    const token = enrollmentSecret;
+    const { token, expiresAt } = issuePairingToken(merchantId);
     const sessionId = crypto.randomUUID();
-    const expiresAt = Date.now() + (10 * 60 * 1000); // 10 minutes
 
     const pairingPayloadObj = {
       version: 'v1',
