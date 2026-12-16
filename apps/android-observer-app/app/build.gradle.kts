@@ -36,4 +36,6 @@ dependencies {
     implementation("com.google.android.material:material:1.11.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // ZXing core is vendored (QrScannerActivity imports com.google.zxing.*)
+    implementation(files("libs/core-3.5.3.jar"))
 }
